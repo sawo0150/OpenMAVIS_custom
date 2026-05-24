@@ -171,6 +171,10 @@ public:
     void SaveTrajectoryEuRoC(const string &filename, Map* pMap);
     void SaveKeyFrameTrajectoryEuRoC(const string &filename, Map* pMap);
 
+    // Export keyframe poses, sparse map points, and 2D-3D observations for
+    // the ORB-SLAM3 -> 3DGS bridge reprojection gate.
+    void SaveKeyFrameDatasetFor3DGS(const string &outputDir, const string &sequenceDir="");
+
     // Save data used for initialization debug
     void SaveDebugData(const int &iniIdx);
 

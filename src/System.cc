@@ -35,9 +35,113 @@
 #include <boost/archive/binary_oarchive.hpp>
 #include <boost/archive/xml_iarchive.hpp>
 #include <boost/archive/xml_oarchive.hpp>
+#include <cstdlib>
+#include <cerrno>
+#include <cmath>
+#include <sys/stat.h>
 
 namespace ORB_SLAM3
 {
+
+namespace
+{
+bool MakeDirIfNeeded(const string &path)
+{
+    if(path.empty())
+        return false;
+    if(mkdir(path.c_str(), 0755) == 0)
+        return true;
+    return errno == EEXIST;
+}
+
+bool MakeDirs(const string &path)
+{
+    if(path.empty())
+        return false;
+    string current;
+    for(size_t i = 0; i < path.size(); ++i)
+    {
+        current.push_back(path[i]);
+        if(path[i] == '/' && current.size() > 1)
+        {
+            if(!MakeDirIfNeeded(current))
+                return false;
+        }
+    }
+    return MakeDirIfNeeded(path);
+}
+
+string JoinPath(const string &a, const string &b)
+{
+    if(a.empty())
+        return b;
+    if(a.back() == '/')
+        return a + b;
+    return a + "/" + b;
+}
+
+void WriteMatrix4Json(ostream &os, const Sophus::SE3f &T)
+{
+    Eigen::Matrix4f M = T.matrix();
+    os << "[";
+    for(int r = 0; r < 4; ++r)
+    {
+        if(r > 0) os << ",";
+        os << "[";
+        for(int c = 0; c < 4; ++c)
+        {
+            if(c > 0) os << ",";
+            os << setprecision(9) << M(r, c);
+        }
+        os << "]";
+    }
+    os << "]";
+}
+
+void WriteVec3Json(ostream &os, const Eigen::Vector3f &v)
+{
+    os << "[" << setprecision(9) << v(0) << "," << v(1) << "," << v(2) << "]";
+}
+
+void WriteOrbDescriptorJson(ostream &os, const cv::Mat &desc)
+{
+    os << "[";
+    if(!desc.empty())
+    {
+        CV_Assert(desc.type() == CV_8U);
+        const cv::Mat row = desc.reshape(1, 1);
+        for(int i = 0; i < row.cols; ++i)
+        {
+            if(i > 0) os << ",";
+            os << static_cast<int>(row.at<unsigned char>(0, i));
+        }
+    }
+    os << "]";
+}
+
+void WriteCameraJson(ostream &os, const string &name, GeometricCamera *pCam)
+{
+    if(!pCam)
+    {
+        os << "null";
+        return;
+    }
+
+    const unsigned int type = pCam->GetType();
+    string model = "unknown";
+    if(type == GeometricCamera::CAM_PINHOLE) model = "pinhole";
+    else if(type == GeometricCamera::CAM_FISHEYE) model = "fisheye_kb8";
+    else if(type == GeometricCamera::CAM_FISHEYE624) model = "fisheye624";
+
+    os << "{\"name\":\"" << name << "\",\"type\":\"" << model << "\",\"type_id\":" << type << ",\"params\":[";
+    for(size_t i = 0; i < pCam->size(); ++i)
+    {
+        if(i > 0) os << ",";
+        os << setprecision(9) << pCam->getParameter(static_cast<int>(i));
+    }
+    os << "]}";
+}
+}
 
 Verbose::eLevel Verbose::th = Verbose::VERBOSITY_NORMAL;
 
@@ -762,6 +866,194 @@ void System::SaveKeyFrameTrajectoryTUM(const string &filename)
     }
 
     f.close();
+}
+
+void System::SaveKeyFrameDatasetFor3DGS(const string &outputDir, const string &sequenceDir)
+{
+    cout << endl << "Exporting ORB keyframe dataset for 3DGS bridge to " << outputDir << " ..." << endl;
+
+    vector<Map*> vpMaps = mpAtlas->GetAllMaps();
+    Map* pBiggerMap = nullptr;
+    int numMaxKFs = 0;
+    for(Map* pMap : vpMaps)
+    {
+        if(pMap && static_cast<int>(pMap->GetAllKeyFrames().size()) > numMaxKFs)
+        {
+            numMaxKFs = static_cast<int>(pMap->GetAllKeyFrames().size());
+            pBiggerMap = pMap;
+        }
+    }
+
+    if(!pBiggerMap)
+    {
+        cerr << "ERROR: There is no map to export." << endl;
+        return;
+    }
+
+    const string debugDir = JoinPath(outputDir, "debug");
+    const string sparseDir = JoinPath(JoinPath(outputDir, "sparse_slam_cam"), "0");
+    if(!MakeDirs(debugDir) || !MakeDirs(sparseDir))
+    {
+        cerr << "ERROR: Could not create export directories under " << outputDir << endl;
+        return;
+    }
+
+    vector<KeyFrame*> vpKFs = pBiggerMap->GetAllKeyFrames();
+    sort(vpKFs.begin(), vpKFs.end(), KeyFrame::lId);
+
+    vector<MapPoint*> vpMPs = pBiggerMap->GetAllMapPoints();
+    sort(vpMPs.begin(), vpMPs.end(), [](MapPoint* a, MapPoint* b) {
+        if(!a) return false;
+        if(!b) return true;
+        return a->mnId < b->mnId;
+    });
+
+    ofstream metaFile(JoinPath(outputDir, "export_meta.json").c_str());
+    ofstream kfFile(JoinPath(outputDir, "keyframes.jsonl").c_str());
+    ofstream mpFile(JoinPath(outputDir, "map_points.jsonl").c_str());
+    ofstream obsFile(JoinPath(outputDir, "observations.jsonl").c_str());
+    ofstream imagesFile(JoinPath(sparseDir, "images.txt").c_str());
+    ofstream pointsFile(JoinPath(sparseDir, "points3D.txt").c_str());
+
+    if(!metaFile.is_open() || !kfFile.is_open() || !mpFile.is_open() ||
+       !obsFile.is_open() || !imagesFile.is_open() || !pointsFile.is_open())
+    {
+        cerr << "ERROR: Could not open one or more export files in " << outputDir << endl;
+        return;
+    }
+
+    metaFile << fixed;
+    metaFile << "{\n";
+    metaFile << "  \"sequence_dir\": \"" << sequenceDir << "\",\n";
+    metaFile << "  \"pose_convention\": \"Tcw_world_to_slam_cam0\",\n";
+    metaFile << "  \"timestamp_unit\": \"seconds_and_ns\",\n";
+    metaFile << "  \"keyframe_count_raw\": " << vpKFs.size() << ",\n";
+    metaFile << "  \"map_point_count_raw\": " << vpMPs.size() << ",\n";
+    metaFile << "  \"cameras\": [";
+    KeyFrame* pFirstValidKF = nullptr;
+    for(KeyFrame* pKF : vpKFs)
+    {
+        if(pKF && !pKF->isBad())
+        {
+            pFirstValidKF = pKF;
+            break;
+        }
+    }
+    if(pFirstValidKF)
+    {
+        WriteCameraJson(metaFile, "cam0", pFirstValidKF->mpCamera);
+        if(pFirstValidKF->mpCamera2)
+        {
+            metaFile << ",";
+            WriteCameraJson(metaFile, "cam1", pFirstValidKF->mpCamera2);
+        }
+    }
+    metaFile << "]\n";
+    metaFile << "}\n";
+
+    imagesFile << fixed << setprecision(9);
+    pointsFile << fixed << setprecision(9);
+
+    size_t exportedKFs = 0;
+    size_t exportedMPs = 0;
+    size_t exportedObs = 0;
+    size_t exportedDescriptors = 0;
+    map<long unsigned int, int> kfIdToImageId;
+    set<long unsigned int> writtenPointIds;
+
+    for(KeyFrame* pKF : vpKFs)
+    {
+        if(!pKF || pKF->isBad())
+            continue;
+
+        const int imageId = static_cast<int>(exportedKFs + 1);
+        kfIdToImageId[pKF->mnId] = imageId;
+        const long long timestampNs = static_cast<long long>(llround(pKF->mTimeStamp * 1e9));
+        const string imageName = to_string(timestampNs) + ".png";
+        const Sophus::SE3f Tcw = pKF->GetPose(0);
+        const Sophus::SE3f Twc = pKF->GetPoseInverse(0);
+        const Eigen::Quaternionf qcw(Tcw.rotationMatrix());
+        const Eigen::Vector3f tcw = Tcw.translation();
+
+        kfFile << fixed;
+        kfFile << "{\"image_id\":" << imageId
+               << ",\"kf_id\":" << pKF->mnId
+               << ",\"frame_id\":" << pKF->mnFrameId
+               << ",\"timestamp_s\":" << setprecision(9) << pKF->mTimeStamp
+               << ",\"timestamp_ns\":" << timestampNs
+               << ",\"image_name\":\"" << imageName << "\""
+               << ",\"slam_camera_id\":0"
+               << ",\"Tcw\":";
+        WriteMatrix4Json(kfFile, Tcw);
+        kfFile << ",\"Twc\":";
+        WriteMatrix4Json(kfFile, Twc);
+        kfFile << "}\n";
+
+        imagesFile << imageId << " "
+                   << qcw.w() << " " << qcw.x() << " " << qcw.y() << " " << qcw.z() << " "
+                   << tcw(0) << " " << tcw(1) << " " << tcw(2) << " 1 "
+                   << imageName << "\n\n";
+
+        const vector<MapPoint*> matches = pKF->GetMapPointMatches();
+        for(size_t idx = 0; idx < matches.size(); ++idx)
+        {
+            MapPoint* pMP = matches[idx];
+            if(!pMP || pMP->isBad())
+                continue;
+            const int camId = pKF->kpIdxToCamIdx(static_cast<int>(idx));
+            const cv::KeyPoint &kp = pKF->GetKey(static_cast<int>(idx));
+            obsFile << "{\"image_id\":" << imageId
+                    << ",\"kf_id\":" << pKF->mnId
+                    << ",\"timestamp_ns\":" << timestampNs
+                    << ",\"map_point_id\":" << pMP->mnId
+                    << ",\"keypoint_idx\":" << idx
+                    << ",\"camera_id\":" << camId
+                    << ",\"u\":" << setprecision(9) << kp.pt.x
+                    << ",\"v\":" << setprecision(9) << kp.pt.y
+                    << ",\"octave\":" << kp.octave
+                    << "}\n";
+            exportedObs++;
+        }
+        exportedKFs++;
+    }
+
+    for(MapPoint* pMP : vpMPs)
+    {
+        if(!pMP || pMP->isBad())
+            continue;
+        const Eigen::Vector3f pos = pMP->GetWorldPos();
+        const cv::Mat descriptor = pMP->GetDescriptor();
+        writtenPointIds.insert(pMP->mnId);
+        mpFile << "{\"map_point_id\":" << pMP->mnId
+               << ",\"xyz\":";
+        WriteVec3Json(mpFile, pos);
+        mpFile << ",\"observations\":" << pMP->Observations()
+               << ",\"found_ratio\":" << setprecision(9) << pMP->GetFoundRatio()
+               << ",\"descriptor_type\":\"orb_cv_8u_32\""
+               << ",\"descriptor\":";
+        WriteOrbDescriptorJson(mpFile, descriptor);
+        mpFile << "}\n";
+        if(!descriptor.empty())
+            exportedDescriptors++;
+
+        pointsFile << pMP->mnId << " "
+                   << pos(0) << " " << pos(1) << " " << pos(2)
+                   << " 128 128 128 0\n";
+        exportedMPs++;
+    }
+
+    ofstream summaryFile(JoinPath(outputDir, "summary.json").c_str());
+    summaryFile << "{\n";
+    summaryFile << "  \"keyframes\": " << exportedKFs << ",\n";
+    summaryFile << "  \"map_points\": " << exportedMPs << ",\n";
+    summaryFile << "  \"map_point_descriptors\": " << exportedDescriptors << ",\n";
+    summaryFile << "  \"observations\": " << exportedObs << ",\n";
+    summaryFile << "  \"pose_convention\": \"Tcw_world_to_slam_cam0\"\n";
+    summaryFile << "}\n";
+
+    cout << "Exported " << exportedKFs << " keyframes, "
+         << exportedMPs << " map points, "
+         << exportedObs << " observations." << endl;
 }
 
 void System::SaveTrajectoryEuRoC(const string &filename)
@@ -1628,4 +1920,3 @@ string System::CalculateCheckSum(string filename, int type)
 }
 
 } //namespace ORB_SLAM
-

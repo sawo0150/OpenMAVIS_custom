@@ -23,6 +23,7 @@
 #include<chrono>
 #include <ctime>
 #include <sstream>
+#include <cstdlib>
 
 #include <opencv2/core/core.hpp>
 
@@ -246,6 +247,13 @@ int main(int argc, char **argv)
     {
         SLAM.SaveTrajectoryEuRoC("CameraTrajectory.txt");
         SLAM.SaveKeyFrameTrajectoryEuRoC("KeyFrameTrajectory.txt");
+    }
+
+    const char* exportDir = std::getenv("ORB_GS_EXPORT_DIR");
+    if(exportDir && string(exportDir).size() > 0)
+    {
+        const string firstSeqDir(argv[3]);
+        SLAM.SaveKeyFrameDatasetFor3DGS(string(exportDir), firstSeqDir);
     }
 
     return 0;
